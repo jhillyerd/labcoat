@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/jhillyerd/labcoat/internal/config"
@@ -79,7 +81,7 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	db, err := bolt.Open(dbPath, 0600, nil)
+	db, err := openDatabase(dbPath, dbLockWarnAfter, dbLockTimeout)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
@@ -147,6 +149,35 @@ func defaultConfigPath() string {
 	}
 
 	return filepath.Join(configRoot, "labcoat", "config.toml")
+}
+
+// Database lock acquisition timings. bbolt waits forever for the file lock
+// by default, so a labcoat instance left running elsewhere would hang startup.
+const (
+	dbLockWarnAfter = time.Second
+	dbLockTimeout   = 10 * time.Second
+)
+
+// openDatabase opens the BoltDB file at path. If the lock is contended it
+// warns on stderr, then gives up after timeout rather than blocking forever.
+func openDatabase(path string, warnAfter, timeout time.Duration) (*bolt.DB, error) {
+	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: warnAfter})
+	if !errors.Is(err, bolt.ErrTimeout) {
+		return db, err
+	}
+
+	fmt.Fprintf(os.Stderr, "database %q is locked by another process, giving up in %s (is labcoat already running?)\n", path, timeout-warnAfter)
+	// bbolt treats a non-positive Timeout as "wait forever"; never hand it one.
+	remaining := timeout - warnAfter
+	if remaining <= 0 {
+		return nil, fmt.Errorf("gave up waiting for database lock on %q after %s, is another labcoat instance still running?", path, timeout)
+	}
+	db, err = bolt.Open(path, 0600, &bolt.Options{Timeout: remaining})
+	if errors.Is(err, bolt.ErrTimeout) {
+		return nil, fmt.Errorf("gave up waiting for database lock on %q after %s, is another labcoat instance still running?", path, timeout)
+	}
+
+	return db, err
 }
 
 func defaultDatabasePath() string {
