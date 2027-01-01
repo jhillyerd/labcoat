@@ -24,7 +24,9 @@ type jumpToLetterMsg string
 func newHostList(hosts []string) hostListModel {
 	items := make([]list.Item, 0, len(hosts))
 	for _, host := range hosts {
-		items = append(items, hostItem{
+		// Bubbles retains the matching items when filtering. Share the status
+		// with those matches instead of replacing the unfiltered item.
+		items = append(items, &hostItem{
 			name:          host,
 			busyCount:     0,
 			commitsBehind: -1,
@@ -66,11 +68,9 @@ func (m hostListModel) Update(msg tea.Msg) (hostListModel, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case hostListIncrBusyMsg:
-		cmd = m.handleHostListBusyMsg(msg.hostName, 1, hostItemStatusEmpty)
-		cmds = append(cmds, cmd)
+		m.handleHostListBusyMsg(msg.hostName, 1, hostItemStatusEmpty)
 	case hostListDecrBusyMsg:
-		cmd = m.handleHostListBusyMsg(msg.hostName, -1, msg.status)
-		cmds = append(cmds, cmd)
+		m.handleHostListBusyMsg(msg.hostName, -1, msg.status)
 	case jumpToLetterMsg:
 		cmd = m.handleJumpToLetterMsg(msg)
 		cmds = append(cmds, cmd)
@@ -89,20 +89,16 @@ func (m hostListModel) Update(msg tea.Msg) (hostListModel, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-func (m *hostListModel) handleHostListBusyMsg(hostName string, delta int, status int) tea.Cmd {
-	for i, h := range m.list.Items() {
-		if h.(hostItem).name == hostName {
-			item := h.(hostItem)
+func (m *hostListModel) handleHostListBusyMsg(hostName string, delta int, status int) {
+	for _, h := range m.list.Items() {
+		item := h.(*hostItem)
+		if item.name == hostName {
 			item.busyCount = max(0, item.busyCount+delta)
 			item.status = status
 			slog.Debug("hostListBusyMsg update", "host", hostName, "busyCount", item.busyCount, "status", status)
-
-			m.list.SetItem(i, item)
-			return nil
+			return
 		}
 	}
-
-	return nil
 }
 
 func (m *hostListModel) handleJumpToLetterMsg(msg jumpToLetterMsg) tea.Cmd {
@@ -121,11 +117,10 @@ func (m *hostListModel) handleJumpToLetterMsg(msg jumpToLetterMsg) tea.Cmd {
 func (m *hostListModel) handleHostChange() tea.Cmd {
 	selected := m.list.SelectedItem()
 
-	// Comparing to previous item is not 100% reliable, this just cuts down on noise.
 	if selected != nil && selected != m.prevItem {
 		m.prevItem = selected
 
-		host, ok := selected.(hostItem)
+		host, ok := selected.(*hostItem)
 		if !ok {
 			slog.Error("Selected item is not a hostItem (bug)")
 			return nil
@@ -171,8 +166,9 @@ const (
 	hostItemStatusFailed
 )
 
-func (item hostItem) FilterValue() string { return string(item.name) }
-func (item hostItem) String() string      { return string(item.name) }
+// FilterValue runs asynchronously, so read only the immutable name.
+func (item *hostItem) FilterValue() string { return item.name }
+func (item *hostItem) String() string      { return item.name }
 
 // behindInfo holds behind-count data for a single host.
 type behindInfo struct {
@@ -209,12 +205,11 @@ func (d itemDelegate) Spacing() int                            { return 0 }
 func (d itemDelegate) Update(_ tea.Msg, _ *list.Model) tea.Cmd { return nil }
 
 func (m *hostListModel) handleHostsBehindMsg(msg hostsBehindMsg) {
-	for i, h := range m.list.Items() {
-		item := h.(hostItem)
+	for _, h := range m.list.Items() {
+		item := h.(*hostItem)
 		if info, ok := msg.counts[item.name]; ok {
 			item.commitsBehind = info.behind
 			item.dirtyDeploy = info.dirty
-			m.list.SetItem(i, item)
 		}
 	}
 }
@@ -226,7 +221,7 @@ var (
 
 // Render a particular hostList entry.
 func (d itemDelegate) Render(w io.Writer, m list.Model, index int, listItem list.Item) {
-	item, ok := listItem.(hostItem)
+	item, ok := listItem.(*hostItem)
 	if !ok {
 		slog.Error("Rendered listItem is not a hostItem (bug)")
 		return
